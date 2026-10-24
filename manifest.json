@@ -1,0 +1,25 @@
+{
+  "name": "Text Editor",
+  "version": "1.0.0",
+  "identifier": "com.freebsdx.texteditor",
+  "executable": "bin/texteditor",
+  "icon": "Resources/icon.svg",
+  "permissions": [
+    "com.freebsdx.permission.UI"
+  ],
+  "mime_types": [
+    "text/plain",
+    "text/markdown",
+    "text/html",
+    "text/css",
+    "text/javascript",
+    "text/x-c++",
+    "text/x-c",
+    "text/x-python",
+    "text/x-rust",
+    "text/x-go",
+    "application/json",
+    "application/xml",
+    "application/x-sh"
+  ]
+}
