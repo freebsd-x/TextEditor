@@ -29,6 +29,9 @@ int main(int argc, char* argv[]) {
     auto editor = std::make_shared<MultilineTextInputWidget>();
     editor->setFontSize(13.0f);
     editor->setPlaceholder("Type here…");
+    // Typing on launch goes into the document, not the File: path field (with
+    // nothing focused, the first field on screen took the keys).
+    editor->setAutofocus(true);
 
     auto filename = std::make_shared<std::string>();
 
