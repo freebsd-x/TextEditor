@@ -14,6 +14,7 @@
 // opened before the sandbox starts. Whatever goes wrong is said on screen.
 
 #include "xkit/widget.h"
+#include "xkit/app_settings.h"
 #include "xkit/application.h"
 #include "xkit/file_dialog.h"
 #include "xkit/dialog.h"
@@ -253,6 +254,7 @@ int main(int argc, char* argv[]) {
     auto zoom = [editor, show_where](int step) {
         float fs = step == 0 ? kBaseFont : editor->fontSize() + static_cast<float>(step);
         editor->setFontSize(std::clamp(fs, 8.0f, 48.0f));
+        AppSettings::save("font-size", std::to_string(std::lround(editor->fontSize())));
         show_where();
     };
 
@@ -596,21 +598,29 @@ int main(int argc, char* argv[]) {
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
     // What the view does, each a switch that says how it is.
-    auto view_switch = [](const std::string& what, bool on, std::function<void(bool)> set) {
+    // Remembered under `name`, for the next time.
+    auto view_switches = std::make_shared<std::vector<std::pair<std::string, std::function<void(bool)>>>>();
+    auto view_switch = [view_switches](const std::string& name, const std::string& what, bool on, std::function<void(bool)> set) {
         auto label = std::make_shared<TextWidget>(what + (on ? ": on" : ": off"), 12.0f);
         label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
-        auto b = std::make_shared<ButtonWidget>(label, [label, what, set, now = std::make_shared<bool>(on)]() {
-            *now = !*now;
-            label->setText(what + (*now ? ": on" : ": off"));
-            set(*now);
+        auto now = std::make_shared<bool>(on);
+        auto turn = [label, what, set, now](bool to) {
+            *now = to;
+            label->setText(what + (to ? ": on" : ": off"));
+            set(to);
+        };
+        view_switches->push_back({name, turn});
+        auto b = std::make_shared<ButtonWidget>(label, [name, turn, now]() {
+            turn(!*now);
+            AppSettings::save(name, *now ? "1" : "0");
         });
         b->setFixedSize(0, 22);
         return b;
     };
     auto status_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
         where_label, language_label,
-        view_switch("Line numbers", true, [editor](bool on) { editor->setLineNumbers(on); editor->focus(); }),
-        view_switch("Word wrap", true, [editor](bool on) { editor->setWrap(on); editor->focus(); }),
+        view_switch("line-numbers", "Line numbers", true, [editor](bool on) { editor->setLineNumbers(on); editor->focus(); }),
+        view_switch("word-wrap", "Word wrap", true, [editor](bool on) { editor->setWrap(on); editor->focus(); }),
         size_label});
     status_bar->setGap(10);
     status_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -635,8 +645,17 @@ int main(int argc, char* argv[]) {
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
         [tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
-         bar_open, find, zoom, show_name, show_tab, close_tab](XBusClient&) {
+         bar_open, find, zoom, show_name, show_tab, close_tab, editor, show_where, view_switches](XBusClient&) {
             show_name();
+            // The view as it was left.
+            for (const auto& [name, turn] : *view_switches)
+                AppSettings::load(name, [turn](const std::string& v) { turn(v != "0"); });
+            AppSettings::load("font-size", [editor, show_where](const std::string& v) {
+                const int size = std::atoi(v.c_str());
+                if (size < 8 || size > 48) return;
+                editor->setFontSize(static_cast<float>(size));
+                show_where();
+            });
 
             // This runs before the sandbox starts, the one moment a path can be opened.
             if (!initial_file.empty()) {
