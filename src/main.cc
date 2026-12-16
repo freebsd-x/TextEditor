@@ -19,6 +19,7 @@
 #include "xkit/file_dialog.h"
 #include "xkit/dialog.h"
 #include "xkit/syntax.h"
+#include "xkit/print.h"
 #include "shared/logger.h"
 #include <algorithm>
 #include <cctype>
@@ -577,6 +578,13 @@ int main(int argc, char* argv[]) {
         editor->focus();
     };
 
+    auto print = [editor, tabs]() {
+        const std::string name = tabs->current()->name();
+        Print::document(name, {}, [name, text = editor->text()](const Print::Job& job, std::string& error) {
+            return textPdf(name, text, job.paper, job.range, true, error);
+        });
+    };
+
     // ── Toolbar ───────────────────────────────────────────────────────────────
     auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
         name_label,
@@ -590,6 +598,8 @@ int main(int argc, char* argv[]) {
         button("Save", [save, tabs]() { save(tabs->current()); }),
         std::make_shared<Spacer>(4, 1),
         button("Save As", [save_as, tabs]() { save_as(tabs->current()); }),
+        std::make_shared<Spacer>(4, 1),
+        button("Print", print),
         std::make_shared<Spacer>(4, 1),
         button("Find", [open_bar]() { open_bar(Bar::Find); })
     });
@@ -644,7 +654,7 @@ int main(int argc, char* argv[]) {
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
-        [tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
+        [print, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
          bar_open, find, zoom, show_name, show_tab, close_tab, editor, show_where, view_switches](XBusClient&) {
             show_name();
             // The view as it was left.
@@ -671,8 +681,12 @@ int main(int argc, char* argv[]) {
             // Shortcuts, handled before the focused field so it doesn't swallow them
             // (evdev keycodes; modifiers bit 2 = Ctrl, 1 = Shift).
             XApplication::setOnShortcut(
-                [tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
+                [print, tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
                     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
+                    if (Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) {
+                        print();
+                        return true;
+                    }
                     const bool ctrl = e.modifiers_ & 2, shift = e.modifiers_ & 1;
                     const int kc = e.value_a_;
                     if (kc == 1 && *bar_open) { (*close_bars)(); return true; }        // Esc
