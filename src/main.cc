@@ -1,8 +1,12 @@
 // TextEditor.xapp — a plain-text editor built on xkit's MultilineTextInputWidget,
 // which provides the editing model (caret, selection, click/drag, double- and
 // triple-click, soft word-wrap, pixel-column Up/Down, undo/redo, Tab and
-// auto-indent). This app adds files (New, Open, Save, Save As, drag-and-drop),
-// find and replace, go to line, zoom, and the line:column status.
+// auto-indent) plus line numbers, unwrapped lines and colours. This app adds files
+// (New, Open, Save, Save As, drag-and-drop), each in a tab, find and replace, go to
+// line, zoom, and the line:column status.
+//
+// There is one text field. The tab shown has its text, caret and undo in it; the
+// others keep theirs (Document::kept), and changing tabs swaps them.
 //
 // The app is sandboxed: it can't open a path. Open and Save As ask the user through
 // the shell's picker and get back one descriptor (xkit/file_dialog.h); the document
@@ -13,9 +17,11 @@
 #include "xkit/application.h"
 #include "xkit/file_dialog.h"
 #include "xkit/dialog.h"
+#include "xkit/syntax.h"
 #include "shared/logger.h"
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <string>
 #include <cerrno>
 #include <cstring>
@@ -70,8 +76,36 @@ struct Document {
     std::string path;
     bool        writable = false;
     bool        edited = false;
-    bool        loading = false;   // setText from a file isn't an edit
+    // What's on the disk (for a new one: nothing), to know it again after Undo.
+    std::size_t saved_size = 0, saved_hash = std::hash<std::string>{}("");
+    void isSaved(const std::string& t) { saved_size = t.size(); saved_hash = std::hash<std::string>{}(t); edited = false; }
+    [[nodiscard]] bool differs(const std::string& t) const { return t.size() != saved_size || std::hash<std::string>{}(t) != saved_hash; }
+    bool        dropped = false;   // "Don't Save", while the window is closing
+    syntax::Language language = syntax::Language::None;
+    MultilineTextInputWidget::Session kept;   // while another tab shows
+    [[nodiscard]] std::string name() const { return path.empty() ? "Untitled" : baseName(path); }
 };
+using DocumentPtr = std::shared_ptr<Document>;
+struct Tabs {
+    std::vector<DocumentPtr> docs;
+    std::size_t active = 0;
+    [[nodiscard]] const DocumentPtr& current() const { return docs[active]; }
+    [[nodiscard]] std::size_t indexOf(const DocumentPtr& d) const {   // docs.size(): closed since
+        return static_cast<std::size_t>(std::find(docs.begin(), docs.end(), d) - docs.begin());
+    }
+};
+
+// A name cut short (between characters) if it's longer than that. The window's title
+// has all of it.
+std::string shortened(std::string n, std::size_t most) {
+    if (n.size() > most) {
+        std::size_t e = most;
+        while (e > 0 && (static_cast<unsigned char>(n[e]) & 0xC0) == 0x80) --e;
+        n = n.substr(0, e) + "…";
+    }
+    return n;
+}
+std::string tabTitle(const Document& d) { return (d.edited ? "* " : "") + shortened(d.name(), 24); }
 
 // Find, case-insensitive unless asked (ASCII letters; other bytes as they are).
 char fold(char c, bool match_case) {
@@ -151,8 +185,13 @@ int main(int argc, char* argv[]) {
     editor->setAutofocus(true);
     editor->setTabText("    ");
     editor->setAutoIndent(true);
+    editor->setLineNumbers(true);
 
-    auto doc = std::make_shared<Document>();
+    auto tabs = std::make_shared<Tabs>();
+    tabs->docs.push_back(std::make_shared<Document>());
+    auto tab_strip = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
+    auto show_tab = std::make_shared<std::function<void(std::size_t)>>();
+    auto close_tab = std::make_shared<std::function<void(std::size_t)>>();
 
     auto name_label = std::make_shared<TextWidget>("Untitled", 13.0f);
     name_label->setFlexGrow(1.0f);
@@ -162,11 +201,21 @@ int main(int argc, char* argv[]) {
         status->setText(text);
         status->setColor(bad ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.6f, 0.75f, 0.6f, 1.0f});
     };
-    auto show_name = [doc, name_label]() {
-        std::string n = doc->path.empty() ? "Untitled" : baseName(doc->path);
-        if (!doc->path.empty() && !doc->writable) n += " (read-only)";
-        name_label->setText((doc->edited ? "* " : "") + n);
-        XApplication::setTitle((doc->edited ? "* " : "") + n + " — Text Editor");
+    // The current name, and the tabs (one bar each, so that many wrap onto more rows).
+    auto show_name = [tabs, name_label, tab_strip, show_tab, close_tab]() {
+        const Document& doc = *tabs->current();
+        std::string n = doc.name();
+        if (!doc.path.empty() && !doc.writable) n += " (read-only)";
+        name_label->setText((doc.edited ? "* " : "") + shortened(doc.name(), 32) + (!doc.path.empty() && !doc.writable ? " (read-only)" : ""));
+        XApplication::setTitle((doc.edited ? "* " : "") + n + " — Text Editor");
+        std::vector<std::shared_ptr<Widget>> bars;
+        for (std::size_t i = 0; i < tabs->docs.size(); ++i)
+            bars.push_back(std::make_shared<TabBarWidget>(std::vector<std::string>{tabTitle(*tabs->docs[i])},
+                i == tabs->active ? 0 : -1, [show_tab, i](int) { (*show_tab)(i); }, [close_tab, i](int) { (*close_tab)(i); }));
+        tab_strip->clearChildren();
+        auto row = std::make_shared<WrapRowWidget>(std::move(bars));
+        row->setCentred(false);
+        tab_strip->addChild(row);
     };
 
     // ── Status bar: where the caret is, the size, the zoom ───────────────────
@@ -175,6 +224,8 @@ int main(int argc, char* argv[]) {
     where_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
     auto size_label = std::make_shared<TextWidget>("", 12.0f);
     size_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+    auto language_label = std::make_shared<TextWidget>("Plain text", 12.0f);
+    language_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
     auto show_where = [editor, where_label, size_label]() {
         const auto& t = editor->text();
         const auto c = editor->caret();
@@ -191,10 +242,11 @@ int main(int argc, char* argv[]) {
         size_label->setText(std::to_string(lineCount(t)) + " lines   " + std::to_string(zoom) + "%");
     };
     editor->setOnCaret([show_where](MultilineTextInputWidget::Caret) { show_where(); });
-    editor->setOnChanged([doc, show_name, say, show_where](const std::string&) {
+    editor->setOnChanged([tabs, show_name, say, show_where](const std::string& text) {
         show_where();
-        if (doc->loading || doc->edited) return;
-        doc->edited = true;
+        const bool differs = tabs->current()->differs(text);
+        if (tabs->current()->edited == differs) return;
+        tabs->current()->edited = differs;
         show_name();
         say("");
     });
@@ -204,53 +256,104 @@ int main(int argc, char* argv[]) {
         show_where();
     };
 
-    // Take text as the document (a file's, or none for a new one).
-    auto take = [doc, editor, show_name, say, show_where](const std::string& content) {
-        doc->loading = true;
-        editor->setText(content);
-        editor->select(0, 0);
-        doc->loading = false;
-        doc->edited = false;
-        show_name();
-        say(doc->path.empty() || doc->writable ? "" : "Read-only: Save As keeps your changes elsewhere");
-        show_where();
+    // The colours for a document, by its name (or its first line).
+    auto set_language = [tabs, editor, language_label](const DocumentPtr& d, const std::string& text) {
+        const auto was = d->language;
+        d->language = syntax::languageOf(d->path, text);
+        if (d != tabs->current()) return;
+        language_label->setText(syntax::nameOf(d->language));
+        if (d->language == was && (d->language == syntax::Language::None) == !editor->highlighter()) return;
+        if (d->language == syntax::Language::None) { editor->setHighlighter(nullptr); return; }
+        editor->setHighlighter([l = d->language](uint32_t state, std::string_view line, std::vector<TextSpan>& out) {
+            return syntax::colour(l, state, line, out);
+        });
     };
-    // Take a descriptor as the document, reading what it holds.
-    auto adopt = [doc, take, say](UniqueFd fd, const std::string& path) {
+    // What a document holds, shown or not.
+    auto text_of = [tabs, editor](const DocumentPtr& d) -> const std::string& {
+        return d == tabs->current() ? editor->text() : d->kept.edit.text;
+    };
+    auto refresh_tab = [tabs, editor, show_name, show_where, say, set_language]() {
+        const auto& d = tabs->current();
+        // (Another tab's colours may be on: the language alone doesn't say.)
+        editor->setHighlighter(nullptr);
+        d->language = syntax::Language::None;
+        set_language(d, editor->text());
+        show_name();
+        show_where();
+        say(d->path.empty() || d->writable ? "" : "Read-only: Save As keeps your changes elsewhere");
+        editor->focus();
+    };
+    *show_tab = [tabs, editor, refresh_tab](std::size_t i) {
+        if (i >= tabs->docs.size()) return;
+        if (i != tabs->active) {
+            const DocumentPtr was = tabs->current(), next = tabs->docs[i];
+            was->kept = editor->swapSession(std::move(next->kept));
+            next->kept = {};
+            tabs->active = i;
+            refresh_tab();
+        } else {
+            editor->focus();
+        }
+    };
+    // A document in a tab of its own, after the others.
+    auto add_tab = [tabs, show_tab](DocumentPtr d) {
+        tabs->docs.push_back(std::move(d));
+        (*show_tab)(tabs->docs.size() - 1);
+    };
+    // Take a descriptor as a document, reading what it holds: in a new tab, in the
+    // empty one the window starts with, or over the same file if it's open already.
+    auto adopt = [tabs, editor, add_tab, show_tab, refresh_tab, text_of, say](UniqueFd fd, const std::string& path) {
         const int flags = ::fcntl(fd.get(), F_GETFL);
         std::string content;
         if (flags < 0 || !readAll(fd.get(), content)) {
             say("Couldn't open " + baseName(path) + ": " + std::strerror(errno), true);
             return false;
         }
-        doc->fd = std::move(fd);
-        doc->path = path;
-        doc->writable = (flags & O_ACCMODE) != O_RDONLY;
-        take(content);
+        DocumentPtr into;
+        for (std::size_t i = 0; i < tabs->docs.size(); ++i)
+            if (tabs->docs[i]->path == path) {
+                (*show_tab)(i);
+                into = tabs->docs[i];
+                if (into->edited) { say("Already open here, with changes that aren't saved"); return true; }
+            }
+        if (const auto& c = tabs->current(); !into && c->path.empty() && !c->edited && text_of(c).empty()) into = c;
+        const bool fresh = !into;
+        if (fresh) into = std::make_shared<Document>();
+        into->fd = std::move(fd);
+        into->path = path;
+        into->writable = (flags & O_ACCMODE) != O_RDONLY;
+        MultilineTextInputWidget::Session s;
+        into->isSaved(content);
+        s.edit.text = std::move(content);
+        if (fresh) {
+            into->kept = std::move(s);
+            add_tab(into);
+        } else {
+            (void)editor->swapSession(std::move(s));
+            refresh_tab();
+        }
         return true;
     };
 
-    auto write_doc = [doc, editor, show_name, say]() {
-        if (writeAll(doc->fd.get(), editor->text())) {
-            doc->edited = false;
+    auto write_doc = [text_of, show_name, set_language, say](const DocumentPtr& d) {
+        if (writeAll(d->fd.get(), text_of(d))) {
+            d->isSaved(text_of(d));
+            set_language(d, text_of(d));
             show_name();
             say("Saved");
-            LOG_INFO("Saved '{}'", doc->path);
+            LOG_INFO("Saved '{}'", d->path);
             return true;
         }
-        say("Couldn't save " + baseName(doc->path) + ": " + std::strerror(errno), true);
+        say("Couldn't save " + d->name() + ": " + std::strerror(errno), true);
+        // Part of it may be on the disk: no text is the saved one now.
+        d->saved_size = std::string::npos;
+        d->edited = true;
+        show_name();
         return false;
     };
     using Then = std::function<void()>;
 
-    // Before what would drop unsaved changes: ask first.
-    auto unless_unsaved = [doc](std::function<void()> then) {
-        if (!doc->edited) { then(); return; }
-        const std::string n = doc->path.empty() ? "Untitled" : baseName(doc->path);
-        Dialog::confirm("Discard changes?", n + " has changes that aren't saved.", "Discard", std::move(then));
-    };
-
-    auto open_picker = [adopt, say](const std::string& dir) {
+    auto open_doc = [adopt, say](const std::string& dir) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
         XFileDialog::pickToOpen(*bus, "Open", dir, [adopt, say](XFileDialog::Picked p) {
@@ -259,44 +362,71 @@ int main(int argc, char* argv[]) {
             (void)adopt(std::move(p.fd), p.path);
         });
     };
-    auto open_doc = [doc, unless_unsaved, open_picker](const std::string& dir) {
-        unless_unsaved([open_picker, dir]() { open_picker(dir); });
-    };
-    auto new_doc = [doc, take, unless_unsaved]() {
-        unless_unsaved([doc, take]() {
-            doc->fd = UniqueFd();
-            doc->path.clear();
-            doc->writable = false;
-            take("");
-        });
-    };
-    // Each takes what to do once the text is saved (closing the window, say).
-    auto save_as = [doc, write_doc, say](Then then = nullptr) {
+    auto new_doc = [add_tab]() { add_tab(std::make_shared<Document>()); };
+    // Each takes what to do once the text is saved (closing the tab, say). The tab
+    // shown may have changed by the time the picker answers: it's `d` that's saved.
+    auto save_as = [tabs, write_doc, say](const DocumentPtr& d, Then then = nullptr) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
-        XFileDialog::pickToSave(*bus, "Save As", dirName(doc->path), [doc, write_doc, say, then](XFileDialog::Picked p) {
-            if (p.cancelled) return;
+        XFileDialog::pickToSave(*bus, "Save As", dirName(d->path), [tabs, d, write_doc, say, then](XFileDialog::Picked p) {
+            if (p.cancelled || tabs->indexOf(d) == tabs->docs.size()) return;
             if (!p.fd) { say("Couldn't save there: " + p.error, true); return; }
-            doc->fd = std::move(p.fd);
-            doc->path = p.path;
-            doc->writable = true;
-            if (write_doc() && then) then();
+            for (const auto& other : tabs->docs)
+                if (other != d && other->path == p.path) {
+                    say(baseName(p.path) + " is open in another tab: close it first", true);
+                    return;
+                }
+            d->fd = std::move(p.fd);
+            d->path = p.path;
+            d->writable = true;
+            if (write_doc(d) && then) then();
         });
     };
-    auto save = [doc, write_doc, save_as](Then then = nullptr) {
-        if (doc->fd && doc->writable) { if (write_doc() && then) then(); }
-        else save_as(then);
+    auto save = [write_doc, save_as](const DocumentPtr& d, Then then = nullptr) {
+        if (d->fd && d->writable) { if (write_doc(d) && then) then(); }
+        else save_as(d, then);
+    };
+    // Before what would lose d's changes: show it, and ask.
+    auto ask_first = [tabs, show_tab, save](const DocumentPtr& d, Then dropped, Then saved) {
+        (*show_tab)(tabs->indexOf(d));
+        Dialog::show("Save changes to " + d->name() + "?", "Your changes are lost if you don't save them.", {
+            {"Don't Save", std::move(dropped)},
+            {"Cancel", nullptr},
+            {"Save", [save, d, saved]() { save(d, saved); }, true},
+        });
+    };
+    // Closing the last tab leaves an empty one.
+    *close_tab = [tabs, editor, show_tab, refresh_tab, show_name, ask_first](std::size_t i) {
+        if (i >= tabs->docs.size()) return;
+        const DocumentPtr d = tabs->docs[i];
+        auto remove = [tabs, d, editor, show_tab, refresh_tab, show_name]() {
+            const std::size_t at = tabs->indexOf(d);
+            if (at == tabs->docs.size()) return;
+            if (tabs->docs.size() == 1) tabs->docs.push_back(std::make_shared<Document>());
+            if (at == tabs->active) (*show_tab)(at + 1 < tabs->docs.size() ? at + 1 : at - 1);
+            tabs->docs.erase(tabs->docs.begin() + static_cast<std::ptrdiff_t>(at));
+            if (tabs->active > at) --tabs->active;
+            show_name();
+        };
+        if (d->edited) ask_first(d, remove, remove);
+        else remove();
     };
 
-    // Closing the window with unsaved changes asks first.
-    XApplication::setOnCloseRequest([doc, save]() {
-        if (!doc->edited) { XApplication::closeWindow(); return; }
-        const std::string n = doc->path.empty() ? "Untitled" : baseName(doc->path);
-        Dialog::show("Save changes to " + n + "?", "Your changes are lost if you don't save them.", {
-            {"Don't Save", []() { XApplication::closeWindow(); }},
-            {"Cancel", nullptr},
-            {"Save", [save]() { save([]() { XApplication::closeWindow(); }); }, true},
-        });
+    // Closing the window asks about each tab with unsaved changes, one after another;
+    // Cancel at any of them keeps the window and every tab.
+    auto close_next = std::make_shared<std::function<void()>>();
+    *close_next = [tabs, ask_first, weak = std::weak_ptr(close_next)]() {
+        auto next = weak.lock();
+        for (const auto& d : tabs->docs) {
+            if (!d->edited || d->dropped) continue;
+            ask_first(d, [d, next]() { d->dropped = true; (*next)(); }, [next]() { (*next)(); });
+            return;
+        }
+        XApplication::closeWindow();
+    };
+    XApplication::setOnCloseRequest([tabs, close_next]() {
+        for (const auto& d : tabs->docs) d->dropped = false;
+        (*close_next)();
     });
 
     // ── Find and replace bar (Ctrl+F, Ctrl+H), go-to-line bar (Ctrl+G) ───────
@@ -453,11 +583,11 @@ int main(int argc, char* argv[]) {
         std::make_shared<Spacer>(8, 1),
         button("New", new_doc),
         std::make_shared<Spacer>(4, 1),
-        button("Open", [open_doc, doc]() { open_doc(dirName(doc->path)); }),
+        button("Open", [open_doc, tabs]() { open_doc(dirName(tabs->current()->path)); }),
         std::make_shared<Spacer>(4, 1),
-        button("Save", [save]() { save(); }),
+        button("Save", [save, tabs]() { save(tabs->current()); }),
         std::make_shared<Spacer>(4, 1),
-        button("Save As", [save_as]() { save_as(); }),
+        button("Save As", [save_as, tabs]() { save_as(tabs->current()); }),
         std::make_shared<Spacer>(4, 1),
         button("Find", [open_bar]() { open_bar(Bar::Find); })
     });
@@ -465,16 +595,36 @@ int main(int argc, char* argv[]) {
     toolbar->setPadding(8);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
-    auto status_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{where_label, size_label});
+    // What the view does, each a switch that says how it is.
+    auto view_switch = [](const std::string& what, bool on, std::function<void(bool)> set) {
+        auto label = std::make_shared<TextWidget>(what + (on ? ": on" : ": off"), 12.0f);
+        label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+        auto b = std::make_shared<ButtonWidget>(label, [label, what, set, now = std::make_shared<bool>(on)]() {
+            *now = !*now;
+            label->setText(what + (*now ? ": on" : ": off"));
+            set(*now);
+        });
+        b->setFixedSize(0, 22);
+        return b;
+    };
+    auto status_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
+        where_label, language_label,
+        view_switch("Line numbers", true, [editor](bool on) { editor->setLineNumbers(on); editor->focus(); }),
+        view_switch("Word wrap", true, [editor](bool on) { editor->setWrap(on); editor->focus(); }),
+        size_label});
+    status_bar->setGap(10);
+    status_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
     status_bar->setBackgroundColor({0.1f, 0.1f, 0.14f, 1.0f});
     status_bar->setPadding(6);
 
     // ── Editor area ───────────────────────────────────────────────────────────
     auto scroll = std::make_shared<ScrollViewWidget>(editor);
     scroll->setFlexGrow(1.0f);
+    scroll->setFills(true);
 
     auto layout = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
         toolbar,
+        tab_strip,
         bar_slot,
         std::make_shared<Spacer>(1, 2),
         scroll,
@@ -484,8 +634,8 @@ int main(int argc, char* argv[]) {
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
-        [doc, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
-         bar_open, find, zoom, show_name, unless_unsaved](XBusClient&) {
+        [tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
+         bar_open, find, zoom, show_name, show_tab, close_tab](XBusClient&) {
             show_name();
 
             // This runs before the sandbox starts, the one moment a path can be opened.
@@ -502,7 +652,7 @@ int main(int argc, char* argv[]) {
             // Shortcuts, handled before the focused field so it doesn't swallow them
             // (evdev keycodes; modifiers bit 2 = Ctrl, 1 = Shift).
             XApplication::setOnShortcut(
-                [doc, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom](const InputMessage& e) -> bool {
+                [tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
                     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
                     const bool ctrl = e.modifiers_ & 2, shift = e.modifiers_ & 1;
                     const int kc = e.value_a_;
@@ -510,9 +660,16 @@ int main(int argc, char* argv[]) {
                     if (kc == 61 && !ctrl) { (void)find(!shift, false); return true; }             // F3, Shift+F3
                     if (!ctrl) return false;
                     switch (kc) {
-                        case 31: shift ? save_as() : save(); return true;                           // S
-                        case 24: open_doc(dirName(doc->path)); return true;                         // O
-                        case 49: new_doc(); return true;                                            // N
+                        case 31: shift ? save_as(tabs->current()) : save(tabs->current()); return true;                           // S
+                        case 24: open_doc(dirName(tabs->current()->path)); return true;             // O
+                        case 49: case 20: new_doc(); return true;                                   // N, T
+                        case 17: (*close_tab)(tabs->active); return true;                           // W
+                        case 15: case 109: case 104: {                                              // Tab, Page Down / Up
+                            const bool back = kc == 104 || (kc == 15 && shift);
+                            const std::size_t n = tabs->docs.size();
+                            (*show_tab)((tabs->active + (back ? n - 1 : 1)) % n);
+                            return true;
+                        }
                         case 33: open_bar(Bar::Find); return true;                                  // F
                         case 35: open_bar(Bar::Replace); return true;                               // H
                         case 34: open_bar(Bar::GoTo); return true;                                  // G
@@ -526,15 +683,13 @@ int main(int argc, char* argv[]) {
             // A file dragged out of Files comes open. From elsewhere it's a name the
             // sandbox can't open, so the picker opens at its folder to confirm it.
             XApplication::setOnDrop("text/uri-list",
-                [open_doc, adopt, unless_unsaved](float /*x*/, float /*y*/, const std::string& data) {
+                [open_doc, adopt](float /*x*/, float /*y*/, const std::string& data) {
                     std::string p = data;
                     if (p.starts_with("file://")) p = p.substr(7);
                     while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' '))
                         p.pop_back();
                     if (p.empty()) return;
-                    // (Shared: there may be a question about unsaved changes first.)
-                    auto fd = std::make_shared<UniqueFd>(XApplication::takeDroppedFile());
-                    if (*fd) unless_unsaved([adopt, fd, p]() { (void)adopt(std::move(*fd), p); });
+                    if (UniqueFd fd = XApplication::takeDroppedFile()) (void)adopt(std::move(fd), p);
                     else open_doc(dirName(p));
                 });
         });
