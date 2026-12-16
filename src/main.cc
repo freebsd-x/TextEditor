@@ -485,7 +485,7 @@ int main(int argc, char* argv[]) {
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
         [doc, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
-         bar_open, find, zoom, show_name](XBusClient&) {
+         bar_open, find, zoom, show_name, unless_unsaved](XBusClient&) {
             show_name();
 
             // This runs before the sandbox starts, the one moment a path can be opened.
@@ -523,15 +523,19 @@ int main(int argc, char* argv[]) {
                     }
                 });
 
-            // A drop names a file the sandbox can't open by name, so the picker
-            // opens at its folder and the user confirms it.
+            // A file dragged out of Files comes open. From elsewhere it's a name the
+            // sandbox can't open, so the picker opens at its folder to confirm it.
             XApplication::setOnDrop("text/uri-list",
-                [open_doc](float /*x*/, float /*y*/, const std::string& data) {
+                [open_doc, adopt, unless_unsaved](float /*x*/, float /*y*/, const std::string& data) {
                     std::string p = data;
                     if (p.starts_with("file://")) p = p.substr(7);
                     while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' '))
                         p.pop_back();
-                    if (!p.empty()) open_doc(dirName(p));
+                    if (p.empty()) return;
+                    // (Shared: there may be a question about unsaved changes first.)
+                    auto fd = std::make_shared<UniqueFd>(XApplication::takeDroppedFile());
+                    if (*fd) unless_unsaved([adopt, fd, p]() { (void)adopt(std::move(*fd), p); });
+                    else open_doc(dirName(p));
                 });
         });
 }
