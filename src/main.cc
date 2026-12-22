@@ -13,6 +13,7 @@
 // keeps it, so Save needs no further asking. A file named on the command line is
 // opened before the sandbox starts. Whatever goes wrong is said on screen.
 
+#include "xkit/translator.h"
 #include "xkit/widget.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
@@ -85,7 +86,7 @@ struct Document {
     bool        dropped = false;   // "Don't Save", while the window is closing
     syntax::Language language = syntax::Language::None;
     MultilineTextInputWidget::Session kept;   // while another tab shows
-    [[nodiscard]] std::string name() const { return path.empty() ? "Untitled" : baseName(path); }
+    [[nodiscard]] std::string name() const { return path.empty() ? fbx::xkit::tr("Untitled") : baseName(path); }
 };
 using DocumentPtr = std::shared_ptr<Document>;
 struct Tabs {
@@ -166,7 +167,7 @@ std::size_t lineCount(const std::string& t) {
 constexpr float kBaseFont = 13.0f;
 
 std::shared_ptr<ButtonWidget> button(const std::string& label, std::function<void()> on) {
-    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(label, 13.0f), std::move(on));
+    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(label), 13.0f), std::move(on));
     b->setPadding(8);
     return b;
 }
@@ -183,7 +184,7 @@ int main(int argc, char* argv[]) {
 
     auto editor = std::make_shared<MultilineTextInputWidget>();
     editor->setFontSize(kBaseFont);
-    editor->setPlaceholder("Type here…");
+    editor->setPlaceholder(fbx::xkit::tr("Type here…"));
     editor->setAutofocus(true);
     editor->setTabText("    ");
     editor->setAutoIndent(true);
@@ -195,21 +196,21 @@ int main(int argc, char* argv[]) {
     auto show_tab = std::make_shared<std::function<void(std::size_t)>>();
     auto close_tab = std::make_shared<std::function<void(std::size_t)>>();
 
-    auto name_label = std::make_shared<TextWidget>("Untitled", 13.0f);
+    auto name_label = std::make_shared<TextWidget>(fbx::xkit::tr("Untitled"), 13.0f);
     name_label->setFlexGrow(1.0f);
     auto status = std::make_shared<TextWidget>("", 12.0f);
 
     auto say = [status](const std::string& text, bool bad = false) {
-        status->setText(text);
+        status->setText(fbx::xkit::tr(text));
         status->setColor(bad ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.6f, 0.75f, 0.6f, 1.0f});
     };
     // The current name, and the tabs (one bar each, so that many wrap onto more rows).
     auto show_name = [tabs, name_label, tab_strip, show_tab, close_tab]() {
         const Document& doc = *tabs->current();
         std::string n = doc.name();
-        if (!doc.path.empty() && !doc.writable) n += " (read-only)";
-        name_label->setText((doc.edited ? "* " : "") + shortened(doc.name(), 32) + (!doc.path.empty() && !doc.writable ? " (read-only)" : ""));
-        XApplication::setTitle((doc.edited ? "* " : "") + n + " — Text Editor");
+        if (!doc.path.empty() && !doc.writable) n += " " + fbx::xkit::tr("(read-only)");
+        name_label->setText((doc.edited ? "* " : "") + shortened(doc.name(), 32) + (!doc.path.empty() && !doc.writable ? " " + fbx::xkit::tr("(read-only)") : ""));
+        XApplication::setTitle((doc.edited ? "* " : "") + n + " — " + fbx::xkit::tr("Text Editor"));
         std::vector<std::shared_ptr<Widget>> bars;
         for (std::size_t i = 0; i < tabs->docs.size(); ++i)
             bars.push_back(std::make_shared<TabBarWidget>(std::vector<std::string>{tabTitle(*tabs->docs[i])},
@@ -221,27 +222,27 @@ int main(int argc, char* argv[]) {
     };
 
     // ── Status bar: where the caret is, the size, the zoom ───────────────────
-    auto where_label = std::make_shared<TextWidget>("Ln 1, Col 1", 12.0f);
+    auto where_label = std::make_shared<TextWidget>(fbx::xkit::trf("Ln {0}, Col {1}", {"1", "1"}), 12.0f);
     where_label->setFlexGrow(1.0f);
     where_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
     auto size_label = std::make_shared<TextWidget>("", 12.0f);
     size_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
-    auto language_label = std::make_shared<TextWidget>("Plain text", 12.0f);
+    auto language_label = std::make_shared<TextWidget>(fbx::xkit::tr("Plain text"), 12.0f);
     language_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
     auto show_where = [editor, where_label, size_label]() {
         const auto& t = editor->text();
         const auto c = editor->caret();
         auto [line, col] = lineCol(t, c.cursor);
-        std::string s = "Ln " + std::to_string(line) + ", Col " + std::to_string(col);
+        std::string s = fbx::xkit::trf("Ln {0}, Col {1}", {std::to_string(line), std::to_string(col)});
         if (c.anchor != c.cursor) {
             const auto b = std::min(c.anchor, c.cursor), e = std::max(c.anchor, c.cursor);
             std::size_t chars = 0;
             for (std::size_t k = b; k < e; ++k) if ((static_cast<unsigned char>(t[k]) & 0xC0) != 0x80) ++chars;
-            s += "  (" + std::to_string(chars) + " selected)";
+            s += "  (" + fbx::xkit::trf("{0} selected", {std::to_string(chars)}) + ")";
         }
         where_label->setText(s);
         const int zoom = static_cast<int>(std::lround(editor->fontSize() / kBaseFont * 100.0f));
-        size_label->setText(std::to_string(lineCount(t)) + " lines   " + std::to_string(zoom) + "%");
+        size_label->setText(fbx::xkit::trf("{0} lines", {std::to_string(lineCount(t))}) + "   " + std::to_string(zoom) + "%");
     };
     editor->setOnCaret([show_where](MultilineTextInputWidget::Caret) { show_where(); });
     editor->setOnChanged([tabs, show_name, say, show_where](const std::string& text) {
@@ -264,7 +265,7 @@ int main(int argc, char* argv[]) {
         const auto was = d->language;
         d->language = syntax::languageOf(d->path, text);
         if (d != tabs->current()) return;
-        language_label->setText(syntax::nameOf(d->language));
+        language_label->setText(fbx::xkit::tr(syntax::nameOf(d->language)));
         if (d->language == was && (d->language == syntax::Language::None) == !editor->highlighter()) return;
         if (d->language == syntax::Language::None) { editor->setHighlighter(nullptr); return; }
         editor->setHighlighter([l = d->language](uint32_t state, std::string_view line, std::vector<TextSpan>& out) {
@@ -309,7 +310,7 @@ int main(int argc, char* argv[]) {
         const int flags = ::fcntl(fd.get(), F_GETFL);
         std::string content;
         if (flags < 0 || !readAll(fd.get(), content)) {
-            say("Couldn't open " + baseName(path) + ": " + std::strerror(errno), true);
+            say(fbx::xkit::trf("Couldn't open {0}: {1}", {baseName(path), std::strerror(errno)}), true);
             return false;
         }
         DocumentPtr into;
@@ -347,7 +348,7 @@ int main(int argc, char* argv[]) {
             LOG_INFO("Saved '{}'", d->path);
             return true;
         }
-        say("Couldn't save " + d->name() + ": " + std::strerror(errno), true);
+        say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(errno)}), true);
         // Part of it may be on the disk: no text is the saved one now.
         d->saved_size = std::string::npos;
         d->edited = true;
@@ -359,9 +360,9 @@ int main(int argc, char* argv[]) {
     auto open_doc = [adopt, say](const std::string& dir) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
-        XFileDialog::pickToOpen(*bus, "Open", dir, [adopt, say](XFileDialog::Picked p) {
+        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Open"), dir, [adopt, say](XFileDialog::Picked p) {
             if (p.cancelled) return;
-            if (!p.fd) { say("Couldn't open that file: " + p.error, true); return; }
+            if (!p.fd) { say(fbx::xkit::trf("Couldn't open that file: {0}", {p.error}), true); return; }
             (void)adopt(std::move(p.fd), p.path);
         });
     };
@@ -373,7 +374,7 @@ int main(int argc, char* argv[]) {
         if (!bus) return;
         XFileDialog::pickToSave(*bus, "Save As", dirName(d->path), [tabs, d, write_doc, say, then](XFileDialog::Picked p) {
             if (p.cancelled || tabs->indexOf(d) == tabs->docs.size()) return;
-            if (!p.fd) { say("Couldn't save there: " + p.error, true); return; }
+            if (!p.fd) { say(fbx::xkit::trf("Couldn't save there: {0}", {p.error}), true); return; }
             for (const auto& other : tabs->docs)
                 if (other != d && other->path == p.path) {
                     say(baseName(p.path) + " is open in another tab: close it first", true);
@@ -392,7 +393,7 @@ int main(int argc, char* argv[]) {
     // Before what would lose d's changes: show it, and ask.
     auto ask_first = [tabs, show_tab, save](const DocumentPtr& d, Then dropped, Then saved) {
         (*show_tab)(tabs->indexOf(d));
-        Dialog::show("Save changes to " + d->name() + "?", "Your changes are lost if you don't save them.", {
+        Dialog::show(fbx::xkit::trf("Save changes to {0}?", {d->name()}), "Your changes are lost if you don't save them.", {
             {"Don't Save", std::move(dropped)},
             {"Cancel", nullptr},
             {"Save", [save, d, saved]() { save(d, saved); }, true},
@@ -434,12 +435,12 @@ int main(int argc, char* argv[]) {
 
     // ── Find and replace bar (Ctrl+F, Ctrl+H), go-to-line bar (Ctrl+G) ───────
     auto find_input = std::make_shared<TextInputWidget>();
-    find_input->setPlaceholder("Find");
+    find_input->setPlaceholder(fbx::xkit::tr("Find"));
     find_input->setFontSize(13.0f);
     find_input->setFixedSize(220, 0);
     find_input->setAutofocus(true);   // when the bar comes up (focus() reaches it once it's there)
     auto replace_input = std::make_shared<TextInputWidget>();
-    replace_input->setPlaceholder("Replace with");
+    replace_input->setPlaceholder(fbx::xkit::tr("Replace with"));
     replace_input->setFontSize(13.0f);
     replace_input->setFixedSize(220, 0);
     auto found_label = std::make_shared<TextWidget>("", 12.0f);
@@ -456,12 +457,12 @@ int main(int argc, char* argv[]) {
         const std::size_t from = forward ? (from_selection_start ? b : e) : b;
         const std::size_t at = findFrom(t, q, from, forward, *match_case);
         if (at == std::string::npos) {
-            found_label->setText("Not found");
+            found_label->setText(fbx::xkit::tr("Not found"));
             found_label->setColor({0.95f, 0.45f, 0.35f, 1.0f});
             return false;
         }
         editor->select(at, at + q.size());
-        found_label->setText(std::to_string(countMatches(t, q, *match_case)) + " found");
+        found_label->setText(fbx::xkit::trf("{0} found", {std::to_string(countMatches(t, q, *match_case))}));
         found_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
         return true;
     };
@@ -486,9 +487,9 @@ int main(int argc, char* argv[]) {
             if (matchAt(t, i, q, *match_case)) { out += replace_input->text(); i += q.size(); ++n; }
             else out += t[i++];
         }
-        if (n == 0) { found_label->setText("Not found"); return; }
+        if (n == 0) { found_label->setText(fbx::xkit::tr("Not found")); return; }
         editor->replaceRange(0, t.size(), out);   // one edit: one undo puts it all back
-        found_label->setText("Replaced " + std::to_string(n));
+        found_label->setText(fbx::xkit::trf("Replaced {0}", {std::to_string(n)}));
     };
     replace_input->setOnSubmit([replace_one](const std::string&) { replace_one(); });
 
@@ -509,7 +510,7 @@ int main(int argc, char* argv[]) {
     replace_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
     auto goto_input = std::make_shared<TextInputWidget>();
-    goto_input->setPlaceholder("Line");
+    goto_input->setPlaceholder(fbx::xkit::tr("Line"));
     goto_input->setFontSize(13.0f);
     goto_input->setFixedSize(120, 0);
     goto_input->setAutofocus(true);
@@ -525,7 +526,7 @@ int main(int argc, char* argv[]) {
     };
     goto_input->setOnSubmit([go_to](const std::string&) { go_to(); });
     auto goto_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        std::make_shared<TextWidget>("Go to line", 13.0f), std::make_shared<Spacer>(6, 1),
+        std::make_shared<TextWidget>(fbx::xkit::tr("Go to line"), 13.0f), std::make_shared<Spacer>(6, 1),
         goto_input, std::make_shared<Spacer>(6, 1), button("Go", go_to)});
     goto_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
@@ -611,12 +612,12 @@ int main(int argc, char* argv[]) {
     // Remembered under `name`, for the next time.
     auto view_switches = std::make_shared<std::vector<std::pair<std::string, std::function<void(bool)>>>>();
     auto view_switch = [view_switches](const std::string& name, const std::string& what, bool on, std::function<void(bool)> set) {
-        auto label = std::make_shared<TextWidget>(what + (on ? ": on" : ": off"), 12.0f);
+        auto label = std::make_shared<TextWidget>(fbx::xkit::tr(what) + ": " + fbx::xkit::tr(on ? "on" : "off"), 12.0f);
         label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
         auto now = std::make_shared<bool>(on);
         auto turn = [label, what, set, now](bool to) {
             *now = to;
-            label->setText(what + (to ? ": on" : ": off"));
+            label->setText(fbx::xkit::tr(what) + ": " + fbx::xkit::tr(to ? "on" : "off"));
             set(to);
         };
         view_switches->push_back({name, turn});
@@ -673,7 +674,7 @@ int main(int argc, char* argv[]) {
                 if (fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM))
                     fd = ::open(initial_file.c_str(), O_RDONLY | O_CLOEXEC);
                 if (fd < 0)
-                    say("Couldn't open " + baseName(initial_file) + ": " + std::strerror(errno), true);
+                    say(fbx::xkit::trf("Couldn't open {0}: {1}", {baseName(initial_file), std::strerror(errno)}), true);
                 else if (adopt(UniqueFd(fd), initial_file))
                     LOG_INFO("Opened file: {}", initial_file);
             }
