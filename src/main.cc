@@ -167,7 +167,7 @@ std::size_t lineCount(const std::string& t) {
 constexpr float kBaseFont = 13.0f;
 
 std::shared_ptr<ButtonWidget> button(const std::string& label, std::function<void()> on) {
-    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(label), 13.0f), std::move(on));
+    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr(label), textSize(TextRole::Body)), std::move(on));
     b->setPadding(8);
     return b;
 }
@@ -196,13 +196,13 @@ int main(int argc, char* argv[]) {
     auto show_tab = std::make_shared<std::function<void(std::size_t)>>();
     auto close_tab = std::make_shared<std::function<void(std::size_t)>>();
 
-    auto name_label = std::make_shared<TextWidget>(fbx::xkit::tr("Untitled"), 13.0f);
+    auto name_label = std::make_shared<TextWidget>(fbx::xkit::tr("Untitled"), textSize(TextRole::Body));
     name_label->setFlexGrow(1.0f);
-    auto status = std::make_shared<TextWidget>("", 12.0f);
+    auto status = std::make_shared<TextWidget>("", textSize(TextRole::Body));
 
     auto say = [status](const std::string& text, bool bad = false) {
         status->setText(fbx::xkit::tr(text));
-        status->setColor(bad ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.6f, 0.75f, 0.6f, 1.0f});
+        status->setColor(bad ? ThemeRole::Danger : ThemeRole::Success);
     };
     // The current name, and the tabs (one bar each, so that many wrap onto more rows).
     auto show_name = [tabs, name_label, tab_strip, show_tab, close_tab]() {
@@ -222,13 +222,13 @@ int main(int argc, char* argv[]) {
     };
 
     // ── Status bar: where the caret is, the size, the zoom ───────────────────
-    auto where_label = std::make_shared<TextWidget>(fbx::xkit::trf("Ln {0}, Col {1}", {"1", "1"}), 12.0f);
+    auto where_label = std::make_shared<TextWidget>(fbx::xkit::trf("Ln {0}, Col {1}", {"1", "1"}), textSize(TextRole::Body));
     where_label->setFlexGrow(1.0f);
-    where_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
-    auto size_label = std::make_shared<TextWidget>("", 12.0f);
-    size_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
-    auto language_label = std::make_shared<TextWidget>(fbx::xkit::tr("Plain text"), 12.0f);
-    language_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+    where_label->setColor(ThemeRole::TextSecondary);
+    auto size_label = std::make_shared<TextWidget>("", textSize(TextRole::Body));
+    size_label->setColor(ThemeRole::TextSecondary);
+    auto language_label = std::make_shared<TextWidget>(fbx::xkit::tr("Plain text"), textSize(TextRole::Body));
+    language_label->setColor(ThemeRole::TextSecondary);
     auto show_where = [editor, where_label, size_label]() {
         const auto& t = editor->text();
         const auto c = editor->caret();
@@ -435,16 +435,22 @@ int main(int argc, char* argv[]) {
 
     // ── Find and replace bar (Ctrl+F, Ctrl+H), go-to-line bar (Ctrl+G) ───────
     auto find_input = std::make_shared<TextInputWidget>();
+    find_input->setPadding(8);
+    find_input->setBorderRadius(radius::control);
+    find_input->setBackgroundColor(ThemeRole::Background);   // a field, set into the bar
     find_input->setPlaceholder(fbx::xkit::tr("Find"));
-    find_input->setFontSize(13.0f);
+    find_input->setFontSize(textSize(TextRole::Body));
     find_input->setFixedSize(220, 0);
     find_input->setAutofocus(true);   // when the bar comes up (focus() reaches it once it's there)
     auto replace_input = std::make_shared<TextInputWidget>();
+    replace_input->setPadding(8);
+    replace_input->setBorderRadius(radius::control);
+    replace_input->setBackgroundColor(ThemeRole::Background);   // a field, set into the bar
     replace_input->setPlaceholder(fbx::xkit::tr("Replace with"));
-    replace_input->setFontSize(13.0f);
+    replace_input->setFontSize(textSize(TextRole::Body));
     replace_input->setFixedSize(220, 0);
-    auto found_label = std::make_shared<TextWidget>("", 12.0f);
-    found_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+    auto found_label = std::make_shared<TextWidget>("", textSize(TextRole::Body));
+    found_label->setColor(ThemeRole::TextSecondary);
     auto match_case = std::make_shared<bool>(false);
 
     // Select the next (or previous) match from the caret; say how many there are.
@@ -458,12 +464,12 @@ int main(int argc, char* argv[]) {
         const std::size_t at = findFrom(t, q, from, forward, *match_case);
         if (at == std::string::npos) {
             found_label->setText(fbx::xkit::tr("Not found"));
-            found_label->setColor({0.95f, 0.45f, 0.35f, 1.0f});
+            found_label->setColor(ThemeRole::Danger);
             return false;
         }
         editor->select(at, at + q.size());
         found_label->setText(fbx::xkit::trf("{0} found", {std::to_string(countMatches(t, q, *match_case))}));
-        found_label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+        found_label->setColor(ThemeRole::TextSecondary);
         return true;
     };
     find_input->setOnChanged([find](const std::string&) { (void)find(true, true); });
@@ -493,14 +499,14 @@ int main(int argc, char* argv[]) {
     };
     replace_input->setOnSubmit([replace_one](const std::string&) { replace_one(); });
 
-    auto case_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Aa", 13.0f), nullptr);
+    auto case_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Aa", textSize(TextRole::Body)), nullptr);
     case_btn->setPadding(8);
     case_btn->setOnPressed([match_case, case_btn, find]() {
         *match_case = !*match_case;
-        case_btn->setBackgroundColor(*match_case ? Color{0.25f, 0.4f, 0.7f, 1.0f} : Color{0.18f, 0.18f, 0.22f, 1.0f});
+        case_btn->setBackgroundColor(*match_case ? ThemeRole::AccentFill : ThemeRole::SurfaceRaised);
         (void)find(true, true);
     });
-    case_btn->setBackgroundColor({0.18f, 0.18f, 0.22f, 1.0f});
+    case_btn->setBackgroundColor(ThemeRole::SurfaceRaised);
 
     auto find_bar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});
     auto replace_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
@@ -510,8 +516,11 @@ int main(int argc, char* argv[]) {
     replace_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
     auto goto_input = std::make_shared<TextInputWidget>();
+    goto_input->setPadding(8);
+    goto_input->setBorderRadius(radius::control);
+    goto_input->setBackgroundColor(ThemeRole::Background);   // a field, set into the bar
     goto_input->setPlaceholder(fbx::xkit::tr("Line"));
-    goto_input->setFontSize(13.0f);
+    goto_input->setFontSize(textSize(TextRole::Body));
     goto_input->setFixedSize(120, 0);
     goto_input->setAutofocus(true);
     auto go_to = [editor, goto_input]() {
@@ -526,7 +535,7 @@ int main(int argc, char* argv[]) {
     };
     goto_input->setOnSubmit([go_to](const std::string&) { go_to(); });
     auto goto_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        std::make_shared<TextWidget>(fbx::xkit::tr("Go to line"), 13.0f), std::make_shared<Spacer>(6, 1),
+        std::make_shared<TextWidget>(fbx::xkit::tr("Go to line"), textSize(TextRole::Body)), std::make_shared<Spacer>(6, 1),
         goto_input, std::make_shared<Spacer>(6, 1), button("Go", go_to)});
     goto_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
@@ -545,7 +554,7 @@ int main(int argc, char* argv[]) {
     find_bar->addChild(bar_body);
     find_bar->addChild(std::make_shared<Spacer>(8, 1));
     find_bar->addChild(button("×", [close_bars]() { (*close_bars)(); }));
-    find_bar->setBackgroundColor({0.1f, 0.1f, 0.14f, 1.0f});
+    find_bar->setBackgroundColor(ThemeRole::Surface);
     find_bar->setPadding(8);
     auto bar_slot = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
     auto bar_open = std::make_shared<bool>(false);
@@ -604,7 +613,7 @@ int main(int argc, char* argv[]) {
         std::make_shared<Spacer>(4, 1),
         button("Find", [open_bar]() { open_bar(Bar::Find); })
     });
-    toolbar->setBackgroundColor({0.1f, 0.1f, 0.14f, 1.0f});
+    toolbar->setBackgroundColor(ThemeRole::Surface);
     toolbar->setPadding(8);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
@@ -612,8 +621,8 @@ int main(int argc, char* argv[]) {
     // Remembered under `name`, for the next time.
     auto view_switches = std::make_shared<std::vector<std::pair<std::string, std::function<void(bool)>>>>();
     auto view_switch = [view_switches](const std::string& name, const std::string& what, bool on, std::function<void(bool)> set) {
-        auto label = std::make_shared<TextWidget>(fbx::xkit::tr(what) + ": " + fbx::xkit::tr(on ? "on" : "off"), 12.0f);
-        label->setColor({0.65f, 0.65f, 0.7f, 1.0f});
+        auto label = std::make_shared<TextWidget>(fbx::xkit::tr(what) + ": " + fbx::xkit::tr(on ? "on" : "off"), textSize(TextRole::Body));
+        label->setColor(ThemeRole::TextSecondary);
         auto now = std::make_shared<bool>(on);
         auto turn = [label, what, set, now](bool to) {
             *now = to;
@@ -635,7 +644,7 @@ int main(int argc, char* argv[]) {
         size_label});
     status_bar->setGap(10);
     status_bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    status_bar->setBackgroundColor({0.1f, 0.1f, 0.14f, 1.0f});
+    status_bar->setBackgroundColor(ThemeRole::Surface);
     status_bar->setPadding(6);
 
     // ── Editor area ───────────────────────────────────────────────────────────
@@ -651,7 +660,7 @@ int main(int argc, char* argv[]) {
         scroll,
         status_bar
     });
-    layout->setBackgroundColor({0.07f, 0.07f, 0.09f, 1.0f});
+    layout->setBackgroundColor(ThemeRole::Background);
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
