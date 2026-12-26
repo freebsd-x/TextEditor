@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
 #include <vector>
@@ -83,6 +84,19 @@ struct Document {
     std::size_t saved_size = 0, saved_hash = std::hash<std::string>{}("");
     void isSaved(const std::string& t) { saved_size = t.size(); saved_hash = std::hash<std::string>{}(t); edited = false; }
     [[nodiscard]] bool differs(const std::string& t) const { return t.size() != saved_size || std::hash<std::string>{}(t) != saved_hash; }
+    // The file as this editor left it (or found it): another program may write to it, or put
+    // a new one in its place, and then `fd` is the old one, which nobody can open any more.
+    struct stat left{};
+    bool        left_known = false;
+    void leave() { left_known = fd && ::fstat(fd.get(), &left) == 0; }
+    enum class OnDisk { Same, Changed, Gone };
+    [[nodiscard]] OnDisk onDisk() const {
+        struct stat now{};
+        if (!left_known || ::fstat(fd.get(), &now) != 0) return OnDisk::Same;
+        if (now.st_nlink == 0) return OnDisk::Gone;
+        return now.st_size != left.st_size || now.st_mtim.tv_sec != left.st_mtim.tv_sec || now.st_mtim.tv_nsec != left.st_mtim.tv_nsec
+                   ? OnDisk::Changed : OnDisk::Same;
+    }
     bool        dropped = false;   // "Don't Save", while the window is closing
     syntax::Language language = syntax::Language::None;
     MultilineTextInputWidget::Session kept;   // while another tab shows
@@ -313,6 +327,8 @@ int main(int argc, char* argv[]) {
     auto adopt = [tabs, editor, add_tab, show_tab, refresh_tab, text_of, say](UniqueFd fd, const std::string& path) {
         const int flags = ::fcntl(fd.get(), F_GETFL);
         std::string content;
+        struct stat before{};          // (before it's read: a change meanwhile is one)
+        const bool known = ::fstat(fd.get(), &before) == 0;
         if (flags < 0 || !readAll(fd.get(), content)) {
             say(fbx::xkit::trf("Couldn't open {0}: {1}", {baseName(path), std::strerror(errno)}), true);
             return false;
@@ -328,6 +344,8 @@ int main(int argc, char* argv[]) {
         const bool fresh = !into;
         if (fresh) into = std::make_shared<Document>();
         into->fd = std::move(fd);
+        into->left = before;
+        into->left_known = known;
         into->path = path;
         into->writable = (flags & O_ACCMODE) != O_RDONLY;
         MultilineTextInputWidget::Session s;
@@ -344,7 +362,10 @@ int main(int argc, char* argv[]) {
     };
 
     auto write_doc = [text_of, show_name, set_language, say](const DocumentPtr& d) {
-        if (writeAll(d->fd.get(), text_of(d))) {
+        const bool written = writeAll(d->fd.get(), text_of(d));
+        const int why = errno;
+        d->leave();
+        if (written) {
             d->isSaved(text_of(d));
             set_language(d, text_of(d));
             show_name();
@@ -352,7 +373,7 @@ int main(int argc, char* argv[]) {
             LOG_INFO("Saved '{}'", d->path);
             return true;
         }
-        say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(errno)}), true);
+        say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(why)}), true);
         // Part of it may be on the disk: no text is the saved one now.
         d->saved_size = std::string::npos;
         d->edited = true;
@@ -391,8 +412,25 @@ int main(int argc, char* argv[]) {
         });
     };
     auto save = [write_doc, save_as](const DocumentPtr& d, Then then = nullptr) {
-        if (d->fd && d->writable) { if (write_doc(d) && then) then(); }
-        else save_as(d, then);
+        if (!d->fd || !d->writable) return save_as(d, then);
+        const auto write = [write_doc, d, then]() { if (write_doc(d) && then) then(); };
+        const auto elsewhere = [save_as, d, then]() { save_as(d, then); };
+        switch (d->onDisk()) {
+            case Document::OnDisk::Same: return write();
+            case Document::OnDisk::Changed:
+                Dialog::show(fbx::xkit::trf("{0} was changed by another program", {d->name()}), "Saving puts your text in place of what's in the file now.", {
+                    {"Save anyway", write},
+                    {"Save As", elsewhere},
+                    {"Cancel", nullptr, true},
+                });
+                return;
+            case Document::OnDisk::Gone:
+                Dialog::show(fbx::xkit::trf("{0} was replaced or deleted", {d->name()}), "The file you opened isn't there any more. Save your text as a new file, or choose the same name to replace what's there now.", {
+                    {"Cancel", nullptr},
+                    {"Save As", elsewhere, true},
+                });
+                return;
+        }
     };
     // Before what would lose d's changes: show it, and ask.
     auto ask_first = [tabs, show_tab, save](const DocumentPtr& d, Then dropped, Then saved) {
