@@ -231,7 +231,11 @@ int main(int argc, char* argv[]) {
     language_label->setColor(ThemeRole::TextSecondary);
     auto show_where = [editor, where_label, size_label]() {
         const auto& t = editor->text();
-        const auto c = editor->caret();
+        // (Told of a change before the selection follows it: typed over, deleted, or another
+        // tab's shorter text, the old one can end past the text.)
+        auto c = editor->caret();
+        c.cursor = std::min(c.cursor, t.size());
+        c.anchor = std::min(c.anchor, t.size());
         auto [line, col] = lineCol(t, c.cursor);
         std::string s = fbx::xkit::trf("Ln {0}, Col {1}", {std::to_string(line), std::to_string(col)});
         if (c.anchor != c.cursor) {
