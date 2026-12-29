@@ -31,7 +31,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <chrono>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using namespace fbx::xkit;
@@ -97,6 +99,7 @@ struct Document {
         return now.st_size != left.st_size || now.st_mtim.tv_sec != left.st_mtim.tv_sec || now.st_mtim.tv_nsec != left.st_mtim.tv_nsec
                    ? OnDisk::Changed : OnDisk::Same;
     }
+    bool        told_gone = false;
     bool        dropped = false;   // "Don't Save", while the window is closing
     syntax::Language language = syntax::Language::None;
     MultilineTextInputWidget::Session kept;   // while another tab shows
@@ -346,6 +349,7 @@ int main(int argc, char* argv[]) {
         into->fd = std::move(fd);
         into->left = before;
         into->left_known = known;
+        into->told_gone = false;
         into->path = path;
         into->writable = (flags & O_ACCMODE) != O_RDONLY;
         MultilineTextInputWidget::Session s;
@@ -361,10 +365,65 @@ int main(int argc, char* argv[]) {
         return true;
     };
 
+    // What other programs wrote meanwhile: a file that's open and not edited here shows what's
+    // in it now. An edited one stays the person's: saving it asks. Of one that was replaced
+    // there's only the old one here (the sandbox can't open the new): that's said.
+    auto keep_up = [tabs, editor, text_of, set_language, show_name, show_where, say, last = std::make_shared<std::chrono::steady_clock::time_point>()]() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - *last < std::chrono::milliseconds(1500) || XApplication::getPointerCapture()) return;
+        *last = now;
+        for (const DocumentPtr& d : tabs->docs) {
+            const auto is = d->edited ? Document::OnDisk::Same : d->onDisk();
+            const bool shows = d == tabs->current();
+            if (is == Document::OnDisk::Gone && shows && !std::exchange(d->told_gone, true))
+                say(fbx::xkit::trf("{0} was replaced or deleted", {d->name()}));
+            if (is != Document::OnDisk::Changed) continue;
+            struct stat before{}, after{};
+            std::string text;
+            if (::fstat(d->fd.get(), &before) != 0) continue;
+            // (Many empty a file, then write it: once it's been left alone for a moment.)
+            const auto wrote = std::chrono::seconds(before.st_mtim.tv_sec) + std::chrono::nanoseconds(before.st_mtim.tv_nsec);
+            if (std::chrono::abs(std::chrono::system_clock::now().time_since_epoch() - wrote) < std::chrono::milliseconds(300)) continue;
+            if (!readAll(d->fd.get(), text) || ::fstat(d->fd.get(), &after) != 0 || after.st_size != before.st_size ||
+                after.st_mtim.tv_sec != before.st_mtim.tv_sec || after.st_mtim.tv_nsec != before.st_mtim.tv_nsec) continue;
+            if (d->differs(text)) {
+                auto it = shows ? editor->swapSession({}) : std::move(d->kept);
+                if (d->differs(it.edit.text)) {               // half a syllable was being typed: an edit
+                    d->edited = true;
+                } else {
+                    const std::string was = std::exchange(it.edit.text, text);
+                    const auto same = [&](std::size_t at) {   // the same line, and as far along it
+                        at = std::min(at, was.size());
+                        const std::size_t start = at ? was.rfind('\n', at - 1) + 1 : 0;   // (none: npos + 1)
+                        std::size_t to = 0;
+                        for (auto line = std::count(was.begin(), was.begin() + static_cast<std::ptrdiff_t>(start), '\n'); line > 0; --line) {
+                            const std::size_t end = text.find('\n', to);
+                            if (end == std::string::npos) return text.size();
+                            to = end + 1;
+                        }
+                        std::size_t put = std::min({to + (at - start), text.find('\n', to), text.size()});
+                        while (put > to && put < text.size() && (static_cast<unsigned char>(text[put]) & 0xC0) == 0x80) --put;
+                        return put;
+                    };
+                    it.edit.cursor = same(it.edit.cursor), it.edit.anchor = same(it.edit.anchor);
+                    d->isSaved(text);
+                }
+                if (shows) (void)editor->swapSession(std::move(it));
+                else d->kept = std::move(it);
+                show_name();
+                if (d->edited) continue;
+                set_language(d, text);
+                if (shows) show_where(), say(fbx::xkit::trf("{0} was changed by another program", {d->name()}));
+            }
+            d->left = before;
+        }
+    };
+
     auto write_doc = [text_of, show_name, set_language, say](const DocumentPtr& d) {
         const bool written = writeAll(d->fd.get(), text_of(d));
         const int why = errno;
         d->leave();
+        d->told_gone = false;
         if (written) {
             d->isSaved(text_of(d));
             set_language(d, text_of(d));
@@ -706,7 +765,7 @@ int main(int argc, char* argv[]) {
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
-        [print, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
+        [print, keep_up, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
          bar_open, find, zoom, show_name, show_tab, close_tab, editor, show_where, view_switches](XBusClient&) {
             show_name();
             // The view as it was left.
@@ -732,6 +791,7 @@ int main(int argc, char* argv[]) {
 
             // Shortcuts, handled before the focused field so it doesn't swallow them
             // (evdev keycodes; modifiers bit 2 = Ctrl, 1 = Shift).
+            XApplication::setOnFrame(keep_up);
             XApplication::setOnShortcut(
                 [print, tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
                     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
