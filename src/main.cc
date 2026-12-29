@@ -13,6 +13,8 @@
 // keeps it, so Save needs no further asking. A file named on the command line is
 // opened before the sandbox starts. Whatever goes wrong is said on screen.
 
+#include "korean_text.h"
+
 #include "xkit/translator.h"
 #include "xkit/widget.h"
 #include "xkit/app_settings.h"
@@ -82,6 +84,7 @@ struct Document {
     std::string path;
     bool        writable = false;
     bool        edited = false;
+    bool        korean = false;    // the file is in the older Korean encoding, and stays so
     // What's on the disk (for a new one: nothing), to know it again after Undo.
     std::size_t saved_size = 0, saved_hash = std::hash<std::string>{}("");
     void isSaved(const std::string& t) { saved_size = t.size(); saved_hash = std::hash<std::string>{}(t); edited = false; }
@@ -98,6 +101,12 @@ struct Document {
         if (now.st_nlink == 0) return OnDisk::Gone;
         return now.st_size != left.st_size || now.st_mtim.tv_sec != left.st_mtim.tv_sec || now.st_mtim.tv_nsec != left.st_mtim.tv_nsec
                    ? OnDisk::Changed : OnDisk::Same;
+    }
+    // What the file says, of what was read from it.
+    [[nodiscard]] std::string textOf(std::string file) {
+        auto text = koreantext::read(file);
+        korean = text.has_value();
+        return text ? std::move(*text) : std::move(file);
     }
     bool        told_gone = false;
     bool        dropped = false;   // "Don't Save", while the window is closing
@@ -192,6 +201,7 @@ std::shared_ptr<ButtonWidget> button(const std::string& label, std::function<voi
 
 int main(int argc, char* argv[]) {
     Logger::init("texteditor");
+    koreantext::prepare();
     LOG_INFO("Starting Text Editor...");
 
     // Parse --open <path> (sent by xshell via file association).
@@ -353,6 +363,7 @@ int main(int argc, char* argv[]) {
         into->path = path;
         into->writable = (flags & O_ACCMODE) != O_RDONLY;
         MultilineTextInputWidget::Session s;
+        content = into->textOf(std::move(content));
         into->isSaved(content);
         s.edit.text = std::move(content);
         if (fresh) {
@@ -362,6 +373,7 @@ int main(int argc, char* argv[]) {
             (void)editor->swapSession(std::move(s));
             refresh_tab();
         }
+        if (into->korean) say(fbx::xkit::trf("{0} is in the older Korean encoding (EUC-KR), and is saved in it", {into->name()}));
         return true;
     };
 
@@ -386,6 +398,7 @@ int main(int argc, char* argv[]) {
             if (std::chrono::abs(std::chrono::system_clock::now().time_since_epoch() - wrote) < std::chrono::milliseconds(300)) continue;
             if (!readAll(d->fd.get(), text) || ::fstat(d->fd.get(), &after) != 0 || after.st_size != before.st_size ||
                 after.st_mtim.tv_sec != before.st_mtim.tv_sec || after.st_mtim.tv_nsec != before.st_mtim.tv_nsec) continue;
+            text = d->textOf(std::move(text));
             if (d->differs(text)) {
                 auto it = shows ? editor->swapSession({}) : std::move(d->kept);
                 if (d->differs(it.edit.text)) {               // half a syllable was being typed: an edit
@@ -420,7 +433,16 @@ int main(int argc, char* argv[]) {
     };
 
     auto write_doc = [text_of, show_name, set_language, say](const DocumentPtr& d) {
-        const bool written = writeAll(d->fd.get(), text_of(d));
+        std::string bytes = text_of(d);
+        if (d->korean) {
+            auto same = koreantext::written(bytes);
+            if (!same) {                                       // (typed since it was asked: nothing's written)
+                say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(EILSEQ)}), true);
+                return false;
+            }
+            bytes = std::move(*same);
+        }
+        const bool written = writeAll(d->fd.get(), bytes);
         const int why = errno;
         d->leave();
         d->told_gone = false;
@@ -440,6 +462,15 @@ int main(int argc, char* argv[]) {
         return false;
     };
     using Then = std::function<void()>;
+    // A file in the older Korean encoding, and something typed that it hasn't: asked first.
+    auto if_it_holds = [text_of](const DocumentPtr& d, const Then& go) {
+        if (!d->korean || koreantext::written(text_of(d))) return go();
+        Dialog::show(fbx::xkit::trf("{0} can't hold everything you typed", {d->name()}),
+                     "It's in the older Korean encoding (EUC-KR), which lacks some of these characters. Saved as UTF-8 it keeps them all, but older programs may not read it.", {
+            {"Cancel", nullptr},
+            {"Save as UTF-8", [d, go]() { d->korean = false; go(); }, true},
+        });
+    };
 
     auto open_doc = [adopt, say](const std::string& dir) {
         auto* bus = XApplication::getBus();
@@ -453,7 +484,7 @@ int main(int argc, char* argv[]) {
     auto new_doc = [add_tab]() { add_tab(std::make_shared<Document>()); };
     // Each takes what to do once the text is saved (closing the tab, say). The tab
     // shown may have changed by the time the picker answers: it's `d` that's saved.
-    auto save_as = [tabs, write_doc, say](const DocumentPtr& d, Then then = nullptr) {
+    auto pick_and_save = [tabs, write_doc, say](const DocumentPtr& d, const Then& then) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
         XFileDialog::pickToSave(*bus, "Save As", dirName(d->path), [tabs, d, write_doc, say, then](XFileDialog::Picked p) {
@@ -470,9 +501,14 @@ int main(int argc, char* argv[]) {
             if (write_doc(d) && then) then();
         });
     };
-    auto save = [write_doc, save_as](const DocumentPtr& d, Then then = nullptr) {
+    auto save_as = [pick_and_save, if_it_holds](const DocumentPtr& d, Then then = nullptr) {
+        if_it_holds(d, [pick_and_save, d, then]() { pick_and_save(d, then); });
+    };
+    auto save = [write_doc, save_as, if_it_holds](const DocumentPtr& d, Then then = nullptr) {
         if (!d->fd || !d->writable) return save_as(d, then);
-        const auto write = [write_doc, d, then]() { if (write_doc(d) && then) then(); };
+        const auto write = [write_doc, if_it_holds, d, then]() {
+            if_it_holds(d, [write_doc, d, then]() { if (write_doc(d) && then) then(); });
+        };
         const auto elsewhere = [save_as, d, then]() { save_as(d, then); };
         switch (d->onDisk()) {
             case Document::OnDisk::Same: return write();
