@@ -14,6 +14,7 @@
 // opened before the sandbox starts. Whatever goes wrong is said on screen.
 
 #include "korean_text.h"
+#include "wide_text.h"
 
 #include "xkit/translator.h"
 #include "xkit/line_ends.h"
@@ -88,6 +89,7 @@ struct Document {
     bool        edited = false;
     bool        korean = false;    // the file is in the older Korean encoding, and stays so
     bool        dos = false;       // its lines end as Windows ends them, and stay so
+    widetext::Order wide = widetext::Order::None;   // or in UTF-16, with its bytes in this order
     // What's on the disk (for a new one: nothing), to know it again after Undo.
     std::size_t saved_size = 0, saved_hash = std::hash<std::string>{}("");
     void isSaved(const std::string& t) { saved_size = t.size(); saved_hash = std::hash<std::string>{}(t); edited = false; }
@@ -107,8 +109,10 @@ struct Document {
     }
     // What the file says, of what was read from it.
     [[nodiscard]] std::string textOf(std::string file) {
-        auto text = koreantext::read(file);
-        korean = text.has_value();
+        auto text = widetext::read(file);
+        wide = text ? widetext::orderOf(file) : widetext::Order::None;
+        korean = false;
+        if (!text) korean = (text = koreantext::read(file)).has_value();
         if (text) file = std::move(*text);
         dos = fbx::xkit::takeDosEnds(file);
         return file;
@@ -435,6 +439,13 @@ int main(int argc, char* argv[]) {
         if (d->korean) {
             auto same = koreantext::written(bytes);
             if (!same) {                                       // (typed since it was asked: nothing's written)
+                say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(EILSEQ)}), true);
+                return false;
+            }
+            bytes = std::move(*same);
+        } else if (d->wide != widetext::Order::None) {
+            auto same = widetext::written(bytes, d->wide);
+            if (!same) {
                 say(fbx::xkit::trf("Couldn't save {0}: {1}", {d->name(), std::strerror(EILSEQ)}), true);
                 return false;
             }
