@@ -25,6 +25,7 @@
 #include "xkit/syntax.h"
 #include "xkit/print.h"
 #include "shared/logger.h"
+#include "shared/letter_case.h"
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -140,35 +141,28 @@ std::string shortened(std::string n, std::size_t most) {
 }
 std::string tabTitle(const Document& d) { return (d.edited ? "* " : "") + shortened(d.name(), 24); }
 
-// Find, case-insensitive unless asked (ASCII letters; other bytes as they are).
-char fold(char c, bool match_case) {
-    return match_case ? c : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-}
-bool matchAt(const std::string& t, std::size_t i, const std::string& q, bool match_case) {
-    if (i + q.size() > t.size()) return false;
-    for (std::size_t k = 0; k < q.size(); ++k)
-        if (fold(t[i + k], match_case) != fold(q[k], match_case)) return false;
-    return true;
-}
+// Find, case-insensitive unless asked: both texts are given through this. (As long as they were.)
+std::string cased(const std::string& s, bool match_case) { return match_case ? s : lowerCase(s); }
+bool matchAt(const std::string& t, std::size_t i, const std::string& q) { return t.compare(i, q.size(), q) == 0; }
 // The next match at or after `from` (wrapping round), or the last one before it.
-std::size_t findFrom(const std::string& t, const std::string& q, std::size_t from, bool forward, bool match_case) {
+std::size_t findFrom(const std::string& t, const std::string& q, std::size_t from, bool forward) {
     if (q.empty() || q.size() > t.size()) return std::string::npos;
     const std::size_t last = t.size() - q.size();
     from = std::min(from, last + 1);
     if (forward) {
-        for (std::size_t i = from; i <= last; ++i) if (matchAt(t, i, q, match_case)) return i;
-        for (std::size_t i = 0; i < from && i <= last; ++i) if (matchAt(t, i, q, match_case)) return i;
+        for (std::size_t i = from; i <= last; ++i) if (matchAt(t, i, q)) return i;
+        for (std::size_t i = 0; i < from && i <= last; ++i) if (matchAt(t, i, q)) return i;
     } else {
-        for (std::size_t i = from; i-- > 0;) if (i <= last && matchAt(t, i, q, match_case)) return i;
-        for (std::size_t i = last + 1; i-- > from;) if (matchAt(t, i, q, match_case)) return i;
+        for (std::size_t i = from; i-- > 0;) if (i <= last && matchAt(t, i, q)) return i;
+        for (std::size_t i = last + 1; i-- > from;) if (matchAt(t, i, q)) return i;
     }
     return std::string::npos;
 }
-std::size_t countMatches(const std::string& t, const std::string& q, bool match_case) {
+std::size_t countMatches(const std::string& t, const std::string& q) {
     if (q.empty()) return 0;
     std::size_t n = 0;
     for (std::size_t i = 0; i + q.size() <= t.size();)
-        if (matchAt(t, i, q, match_case)) { ++n; i += q.size(); } else ++i;
+        if (matchAt(t, i, q)) { ++n; i += q.size(); } else ++i;
     return n;
 }
 // The 1-based line and column (in characters) of byte i.
@@ -596,20 +590,20 @@ int main(int argc, char* argv[]) {
 
     // Select the next (or previous) match from the caret; say how many there are.
     auto find = [editor, find_input, found_label, match_case](bool forward, bool from_selection_start) {
-        const auto& t = editor->text();
-        const std::string& q = find_input->text();
+        const std::string q = cased(find_input->text(), *match_case);
         if (q.empty()) { found_label->setText(""); return false; }
         const auto c = editor->caret();
         const std::size_t b = std::min(c.anchor, c.cursor), e = std::max(c.anchor, c.cursor);
         const std::size_t from = forward ? (from_selection_start ? b : e) : b;
-        const std::size_t at = findFrom(t, q, from, forward, *match_case);
+        const std::string t = cased(editor->text(), *match_case);
+        const std::size_t at = findFrom(t, q, from, forward);
         if (at == std::string::npos) {
             found_label->setText(fbx::xkit::tr("Not found"));
             found_label->setColor(ThemeRole::Danger);
             return false;
         }
         editor->select(at, at + q.size());
-        found_label->setText(fbx::xkit::trf("{0} found", {std::to_string(countMatches(t, q, *match_case))}));
+        found_label->setText(fbx::xkit::trf("{0} found", {std::to_string(countMatches(t, q))}));
         found_label->setColor(ThemeRole::TextSecondary);
         return true;
     };
@@ -620,18 +614,19 @@ int main(int argc, char* argv[]) {
         const auto& q = find_input->text();
         const auto c = editor->caret();
         const std::size_t b = std::min(c.anchor, c.cursor), e = std::max(c.anchor, c.cursor);
-        if (!q.empty() && e - b == q.size() && matchAt(editor->text(), b, q, *match_case))
+        if (!q.empty() && e - b == q.size() && cased(editor->text().substr(b, e - b), *match_case) == cased(q, *match_case))
             editor->replaceRange(b, e, replace_input->text());
         (void)find(true, false);
     };
     auto replace_all = [editor, find_input, replace_input, match_case, found_label]() {
-        const std::string q = find_input->text();
+        const std::string q = cased(find_input->text(), *match_case);
         if (q.empty()) return;
         const std::string& t = editor->text();
+        const std::string low = cased(t, *match_case);
         std::string out;
         std::size_t n = 0, i = 0;
         while (i < t.size()) {
-            if (matchAt(t, i, q, *match_case)) { out += replace_input->text(); i += q.size(); ++n; }
+            if (matchAt(low, i, q)) { out += replace_input->text(); i += q.size(); ++n; }
             else out += t[i++];
         }
         if (n == 0) { found_label->setText(fbx::xkit::tr("Not found")); return; }
