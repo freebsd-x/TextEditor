@@ -16,6 +16,7 @@
 #include "korean_text.h"
 
 #include "xkit/translator.h"
+#include "xkit/line_ends.h"
 #include "xkit/widget.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
@@ -85,6 +86,7 @@ struct Document {
     bool        writable = false;
     bool        edited = false;
     bool        korean = false;    // the file is in the older Korean encoding, and stays so
+    bool        dos = false;       // its lines end as Windows ends them, and stay so
     // What's on the disk (for a new one: nothing), to know it again after Undo.
     std::size_t saved_size = 0, saved_hash = std::hash<std::string>{}("");
     void isSaved(const std::string& t) { saved_size = t.size(); saved_hash = std::hash<std::string>{}(t); edited = false; }
@@ -106,7 +108,9 @@ struct Document {
     [[nodiscard]] std::string textOf(std::string file) {
         auto text = koreantext::read(file);
         korean = text.has_value();
-        return text ? std::move(*text) : std::move(file);
+        if (text) file = std::move(*text);
+        dos = fbx::xkit::takeDosEnds(file);
+        return file;
     }
     bool        told_gone = false;
     bool        dropped = false;   // "Don't Save", while the window is closing
@@ -433,7 +437,7 @@ int main(int argc, char* argv[]) {
     };
 
     auto write_doc = [text_of, show_name, set_language, say](const DocumentPtr& d) {
-        std::string bytes = text_of(d);
+        std::string bytes = d->dos ? fbx::xkit::withDosEnds(text_of(d)) : text_of(d);
         if (d->korean) {
             auto same = koreantext::written(bytes);
             if (!same) {                                       // (typed since it was asked: nothing's written)
