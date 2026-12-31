@@ -20,6 +20,7 @@
 #include "xkit/line_ends.h"
 #include "xkit/widget.h"
 #include "xkit/app_settings.h"
+#include "xkit/kept_aside.h"
 #include "xkit/application.h"
 #include "xkit/file_dialog.h"
 #include "xkit/dialog.h"
@@ -119,9 +120,27 @@ struct Document {
     }
     bool        told_gone = false;
     bool        dropped = false;   // "Don't Save", while the window is closing
+    Aside       aside;             // its copy, while it isn't saved
+    std::string lost_name, lost_place;   // brought back from one: what it was called, and where that was
+    [[nodiscard]] std::string encoding() const {
+        return std::string(korean ? "k" : "") + (dos ? "d" : "") + (wide == widetext::Order::None ? "" : "w" + std::to_string(static_cast<int>(wide)));
+    }
+    void lost(const Unsaved& u) {
+        lost_name = u.name, lost_place = u.place;
+        korean = u.note.find('k') != std::string::npos;
+        dos = u.note.find('d') != std::string::npos;
+        for (const auto o : {widetext::Order::Little, widetext::Order::Big}) if (u.note.find("w" + std::to_string(static_cast<int>(o))) != std::string::npos) wide = o;
+        saved_size = std::string::npos;          // (nothing is the saved one)
+        edited = true;
+    }
+    // Where Save As begins: there, with its name.
+    [[nodiscard]] std::string suggested() const { return lost_name.empty() ? dirName(path) : lost_place + "/" + "/" + lost_name; }
     syntax::Language language = syntax::Language::None;
     MultilineTextInputWidget::Session kept;   // while another tab shows
-    [[nodiscard]] std::string name() const { return path.empty() ? fbx::xkit::tr("Untitled") : baseName(path); }
+    [[nodiscard]] std::string name() const {
+        if (!path.empty()) return baseName(path);
+        return lost_name.empty() ? fbx::xkit::tr("Untitled") : fbx::xkit::trf("{0} (recovered)", {lost_name});
+    }
 };
 using DocumentPtr = std::shared_ptr<Document>;
 struct Tabs {
@@ -280,6 +299,7 @@ int main(int argc, char* argv[]) {
     editor->setOnCaret([show_where](MultilineTextInputWidget::Caret) { show_where(); });
     editor->setOnChanged([tabs, show_name, say, show_where](const std::string& text) {
         show_where();
+        tabs->current()->aside.touch();
         const bool differs = tabs->current()->differs(text);
         if (tabs->current()->edited == differs) return;
         tabs->current()->edited = differs;
@@ -296,7 +316,7 @@ int main(int argc, char* argv[]) {
     // The colours for a document, by its name (or its first line).
     auto set_language = [tabs, editor, language_label](const DocumentPtr& d, const std::string& text) {
         const auto was = d->language;
-        d->language = syntax::languageOf(d->path, text);
+        d->language = syntax::languageOf(d->path.empty() ? d->lost_name : d->path, text);
         if (d != tabs->current()) return;
         language_label->setText(fbx::xkit::tr(syntax::nameOf(d->language)));
         if (d->language == was && (d->language == syntax::Language::None) == !editor->highlighter()) return;
@@ -496,7 +516,7 @@ int main(int argc, char* argv[]) {
     auto pick_and_save = [tabs, write_doc, say](const DocumentPtr& d, const Then& then) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
-        XFileDialog::pickToSave(*bus, "Save As", dirName(d->path), [tabs, d, write_doc, say, then](XFileDialog::Picked p) {
+        XFileDialog::pickToSave(*bus, "Save As", d->suggested(), [tabs, d, write_doc, say, then](XFileDialog::Picked p) {
             if (p.cancelled || tabs->indexOf(d) == tabs->docs.size()) return;
             if (!p.fd) { say(fbx::xkit::trf("Couldn't save there: {0}", {p.error}), true); return; }
             for (const auto& other : tabs->docs)
@@ -506,6 +526,7 @@ int main(int argc, char* argv[]) {
                 }
             d->fd = std::move(p.fd);
             d->path = p.path;
+            d->lost_name.clear(), d->lost_place.clear();
             d->writable = true;
             if (write_doc(d) && then) then();
         });
@@ -545,15 +566,30 @@ int main(int argc, char* argv[]) {
             {"Save", [save, d, saved]() { save(d, saved); }, true},
         });
     };
+    // What isn't saved is kept aside, for the next time if this one ends without asking.
+    auto aside = std::make_shared<KeptAside>();
+    (void)aside->open("com.freebsdx.texteditor");
+    auto keep_aside = [tabs, text_of, aside](bool all) {
+        for (const DocumentPtr& d : tabs->docs) {
+            if (!d->edited) {
+                aside->drop(d->aside);
+            } else if (all ? d->aside.due : d->aside.isDue()) {
+                (void)aside->keep(d->aside, d->path.empty() ? Unsaved{d->lost_name, d->lost_place, d->encoding(), text_of(d)}
+                                                            : Unsaved{baseName(d->path), dirName(d->path), d->encoding(), text_of(d)});
+            }
+        }
+        aside->settle();
+    };
     // Closing the last tab leaves an empty one.
-    *close_tab = [tabs, editor, show_tab, refresh_tab, show_name, ask_first](std::size_t i) {
+    *close_tab = [tabs, editor, show_tab, refresh_tab, show_name, ask_first, aside](std::size_t i) {
         if (i >= tabs->docs.size()) return;
         const DocumentPtr d = tabs->docs[i];
-        auto remove = [tabs, d, editor, show_tab, refresh_tab, show_name]() {
+        auto remove = [tabs, d, editor, show_tab, refresh_tab, show_name, aside]() {
             const std::size_t at = tabs->indexOf(d);
             if (at == tabs->docs.size()) return;
             if (tabs->docs.size() == 1) tabs->docs.push_back(std::make_shared<Document>());
             if (at == tabs->active) (*show_tab)(at + 1 < tabs->docs.size() ? at + 1 : at - 1);
+            aside->drop(d->aside);
             tabs->docs.erase(tabs->docs.begin() + static_cast<std::ptrdiff_t>(at));
             if (tabs->active > at) --tabs->active;
             show_name();
@@ -565,15 +601,21 @@ int main(int argc, char* argv[]) {
     // Closing the window asks about each tab with unsaved changes, one after another;
     // Cancel at any of them keeps the window and every tab.
     auto close_next = std::make_shared<std::function<void()>>();
-    *close_next = [tabs, ask_first, weak = std::weak_ptr(close_next)]() {
+    auto closed = std::make_shared<bool>(false);
+    *close_next = [tabs, ask_first, closed, weak = std::weak_ptr(close_next)]() {
         auto next = weak.lock();
         for (const auto& d : tabs->docs) {
             if (!d->edited || d->dropped) continue;
             ask_first(d, [d, next]() { d->dropped = true; (*next)(); }, [next]() { (*next)(); });
             return;
         }
+        *closed = true;
         XApplication::closeWindow();
     };
+    XApplication::setOnEnding([tabs, keep_aside, closed, aside]() {
+        if (!*closed) return keep_aside(true);
+        for (const auto& d : tabs->docs) aside->drop(d->aside);   // (each was asked about)
+    });
     XApplication::setOnCloseRequest([tabs, close_next]() {
         for (const auto& d : tabs->docs) d->dropped = false;
         (*close_next)();
@@ -811,7 +853,7 @@ int main(int argc, char* argv[]) {
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
-        [print, keep_up, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
+        [print, keep_up, keep_aside, aside, add_tab, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
          bar_open, find, zoom, show_name, show_tab, close_tab, editor, show_where, view_switches](XBusClient&) {
             show_name();
             // The view as it was left.
@@ -824,6 +866,22 @@ int main(int argc, char* argv[]) {
                 show_where();
             });
 
+            // What an editor that's gone hadn't saved: each in a tab of its own, not saved still.
+            // (Only its text: the file it was isn't opened by a name read from here.)
+            auto lost = aside->take([](const Unsaved&) { return true; });
+            for (auto& l : lost) {
+                auto d = std::make_shared<Document>();
+                d->lost(l.unsaved);
+                d->aside = std::move(l.aside);
+                d->kept.edit.text = std::move(l.unsaved.text);
+                add_tab(d);
+            }
+            if (!lost.empty() && tabs->docs.front()->path.empty() && !tabs->docs.front()->edited) {
+                tabs->docs.erase(tabs->docs.begin());    // (the empty one it begins with)
+                --tabs->active;
+                show_name();
+            }
+
             // This runs before the sandbox starts, the one moment a path can be opened.
             if (!initial_file.empty()) {
                 int fd = ::open(initial_file.c_str(), O_RDWR | O_CLOEXEC);
@@ -834,10 +892,11 @@ int main(int argc, char* argv[]) {
                 else if (adopt(UniqueFd(fd), initial_file))
                     LOG_INFO("Opened file: {}", initial_file);
             }
+            if (!lost.empty()) say("Text that wasn't saved the last time is back. Save it to keep it.");
 
             // Shortcuts, handled before the focused field so it doesn't swallow them
             // (evdev keycodes; modifiers bit 2 = Ctrl, 1 = Shift).
-            XApplication::setOnFrame(keep_up);
+            XApplication::setOnFrame([keep_up, keep_aside]() { keep_up(), keep_aside(false); });
             XApplication::setOnShortcut(
                 [print, tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
                     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
