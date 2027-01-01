@@ -26,6 +26,7 @@
 #include "xkit/dialog.h"
 #include "xkit/syntax.h"
 #include "xkit/print.h"
+#include "xkit/open_files.h"
 #include "shared/logger.h"
 #include "shared/letter_case.h"
 #include <algorithm>
@@ -226,9 +227,7 @@ int main(int argc, char* argv[]) {
     LOG_INFO("Starting Text Editor...");
 
     // Parse --open <path> (sent by xshell via file association).
-    std::string initial_file;
-    for (int i = 1; i < argc - 1; ++i)
-        if (std::strcmp(argv[i], "--open") == 0) { initial_file = argv[i + 1]; break; }
+    const std::vector<std::string> initial_files = fbx::xkit::OpenFilesNow::from(argc, argv).files;
 
     auto editor = std::make_shared<MultilineTextInputWidget>();
     editor->setFontSize(kBaseFont);
@@ -853,7 +852,7 @@ int main(int argc, char* argv[]) {
     show_where();
 
     return XApplication::Run(layout, "/tmp/freebsdx.sock", false, false,
-        [print, keep_up, keep_aside, aside, add_tab, tabs, initial_file, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
+        [print, keep_up, keep_aside, aside, add_tab, tabs, initial_files, adopt, say, save, save_as, open_doc, new_doc, open_bar, close_bars,
          bar_open, find, zoom, show_name, show_tab, close_tab, editor, show_where, view_switches](XBusClient&) {
             show_name();
             // The view as it was left.
@@ -883,20 +882,29 @@ int main(int argc, char* argv[]) {
             }
 
             // This runs before the sandbox starts, the one moment a path can be opened.
-            if (!initial_file.empty()) {
-                int fd = ::open(initial_file.c_str(), O_RDWR | O_CLOEXEC);
+            std::string failed;
+            for (const std::string& file : initial_files) {
+                int fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC);
                 if (fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM))
-                    fd = ::open(initial_file.c_str(), O_RDONLY | O_CLOEXEC);
+                    fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
                 if (fd < 0)
-                    say(fbx::xkit::trf("Couldn't open {0}: {1}", {baseName(initial_file), std::strerror(errno)}), true);
-                else if (adopt(UniqueFd(fd), initial_file))
-                    LOG_INFO("Opened file: {}", initial_file);
+                    failed = fbx::xkit::trf("Couldn't open {0}: {1}", {baseName(file), std::strerror(errno)});
+                else if (adopt(UniqueFd(fd), file))
+                    LOG_INFO("Opened file: {}", file);
             }
+            if (!failed.empty()) say(failed, true);
             if (!lost.empty()) say("Text that wasn't saved the last time is back. Save it to keep it.");
 
             // Shortcuts, handled before the focused field so it doesn't swallow them
             // (evdev keycodes; modifiers bit 2 = Ctrl, 1 = Shift).
-            XApplication::setOnFrame([keep_up, keep_aside]() { keep_up(), keep_aside(false); });
+            XApplication::setOnFrame([keep_up, keep_aside, tabs, open_now = std::make_shared<fbx::xkit::OpenFilesNow>()]() {
+                keep_up(), keep_aside(false);
+                std::vector<std::string> files;
+                for (const DocumentPtr& d : tabs->docs) files.push_back(d->path);
+                // (The one in front once more, last: opened again, it's shown.)
+                if (tabs->active + 1 != files.size()) files.push_back(tabs->current()->path);
+                open_now->say(files);
+            });
             XApplication::setOnShortcut(
                 [print, tabs, save, save_as, open_doc, new_doc, open_bar, close_bars, bar_open, find, zoom, show_tab, close_tab](const InputMessage& e) -> bool {
                     if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
